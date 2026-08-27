@@ -1,104 +1,108 @@
-# AgentCore Project
+# Bedrock AgentCore Support Agent
 
-This project was created with the [AgentCore CLI](https://github.com/aws/agentcore-cli).
+Three agent implementations on Amazon Bedrock AgentCore, built around an e-commerce customer support scenario. The repo covers the path from a single deployed agent to a governed, evaluated, multi-variant setup: MCP tool federation, JWT and OAuth auth on both the inbound and outbound legs, session-scoped memory, human-in-the-loop approval, and A/B testing driven by runtime config bundles.
 
-## Project Structure
+Built during the AWS BeSA program (Batch 10) and extended afterward.
 
+## Architecture
+
+```text
+Browser (Cognito-authenticated UI)
+        |  Bearer JWT
+        v
+AgentCore Runtime  --->  Strands Agent  --->  Bedrock (Claude Sonnet 4.6)
+        |                      |
+        |                      +-- local tools: return policy, product lookup
+        |                      +-- MCP: Exa AI web search (streamable HTTP)
+        |                      +-- MCP: AgentCore Gateway
+        |                               |  OAuth client_credentials (Token Vault)
+        |                               v
+        |                          Lambda targets: refund, warranty
+        |
+        +-- AgentCore Memory (session_id + user_id scoped)
+        +-- OpenTelemetry traces ---> continuous evaluation
 ```
-my-project/
-├── AGENTS.md               # AI coding assistant context
-├── agentcore/
-│   ├── agentcore.json      # Project config (agents, memories, credentials, gateways, evaluators)
-│   ├── aws-targets.json    # Deployment targets (account + region)
-│   ├── .env.local          # Secrets — API keys (gitignored)
-│   ├── .llm-context/       # TypeScript type definitions for AI assistants
-│   │   ├── agentcore.ts    # AgentCoreProjectSpec types
-│   │   ├── aws-targets.ts  # Deployment target types
-│   │   └── mcp.ts          # Gateway and MCP tool types
-│   └── cdk/                # CDK infrastructure (@aws/agentcore-cdk)
-├── app/                    # Agent application code
-└── evaluators/             # Custom evaluator code (if any)
+
+## What's in here
+
+### `app/CustomerSupport/` — primary agent
+
+The main deployment. A Strands agent on AgentCore Runtime serving an e-commerce support desk.
+
+- **Tool federation.** Two local Python tools (return policy by category, product lookup by ID or keyword) alongside two MCP clients — Exa AI for web search over a streamable HTTP transport, and an AgentCore Gateway that exposes Lambda-backed refund and warranty operations as discoverable MCP tools. Tool schemas live in `tool/`.
+- **Inbound auth.** Every invocation requires an `Authorization: Bearer` header. `extract_user_id` pulls the `username` claim from the Cognito JWT to scope the session; requests without a bearer token are rejected at the entrypoint rather than downstream.
+- **Outbound auth.** Gateway egress uses an OAuth2 client-credentials provider held in the AgentCore Token Vault, so the agent never handles a long-lived secret directly.
+- **Memory.** `memory/session.py` wires an AgentCore Memory session manager keyed on both `session_id` and `user_id`, so conversation state persists across turns without leaking between users.
+- **Skill loading.** `skills/fetcher.py` resolves skills from `s3://` prefixes or git repos into a writable temp cache. Includes path-traversal guards on both S3 keys and git subpaths, a 1 GB size ceiling, and git HTTP auth passed via `GIT_CONFIG_*` env vars rather than CLI args so credentials don't land in `/proc/*/cmdline`.
+- **Frontend.** `frontend/` serves a Cognito-authenticated web UI that streams agent responses.
+
+### `app/CustomerSupportAB/` — A/B variant
+
+Same tool surface, different control plane. Instead of a hardcoded system prompt, a `BeforeModelCallEvent` hook reads the active config bundle from `BedrockAgentCoreContext` before every model call and swaps the prompt at runtime. That makes prompt variants deployable as config rather than code, and the resulting traces attributable to a variant. Uses IAM auth rather than JWT.
+
+### `app/OrderResearchAgent/` — declarative agent with HITL
+
+Defined entirely in `harness.json` rather than Python — model, tools, and memory mode as configuration.
+
+- **Code interpreter** tool for producing structured analysis reports.
+- **Gateway** target with OAuth client-credentials egress and a scoped read-only permission (`default-m2m-resource-server/read`).
+- **`approve_exception`** inline function: refunds above the automated limit can't be issued by the agent. It has to call out for manager approval and gets back an approved/denied decision with an approver name. `test_hitl.py` exercises that path.
+- Memory disabled by design — research runs are stateless.
+
+This is the governance piece. The agent's authority is bounded by what the harness grants it, and the expensive action requires a human in the loop.
+
+## Stack
+
+| Layer | Choice |
+| --- | --- |
+| Runtime | Amazon Bedrock AgentCore Runtime |
+| Agent framework | Strands Agents SDK |
+| Model | Claude Sonnet 4.6 (Bedrock) |
+| Tools | MCP (AgentCore Gateway, Exa AI), local Python tools, inline functions |
+| Identity | Amazon Cognito (inbound JWT), AgentCore Token Vault + OAuth2 (outbound) |
+| Authorization | Cedar policies on gateway tools |
+| State | AgentCore Memory |
+| Observability | OpenTelemetry traces, continuous evaluation |
+| Infrastructure | AWS CDK (`agentcore/cdk/`) |
+| Packaging | `uv`, CodeZip runtime |
+
+## Repo layout
+
+```text
+agentcore/              AgentCore project config, deployment targets, CDK stack
+app/CustomerSupport/    Primary agent - JWT auth, memory, MCP federation, web UI
+app/CustomerSupportAB/  A/B variant - config-bundle-driven prompts, IAM auth
+app/OrderResearchAgent/ Declarative harness - code interpreter, HITL approval
+AGENTS.md               Context file for AI coding assistants
 ```
 
-## Getting Started
+## Running it
 
-### Prerequisites
-
-- **Node.js** 20.x or later
-- **Python 3.10+** and **uv** for Python agents ([install uv](https://docs.astral.sh/uv/getting-started/installation/))
-- **AWS credentials** configured (`aws configure` or environment variables)
-- **Docker** (only for Container build agents)
-
-### Development
-
-Run your agent locally:
+Prerequisites: Node.js 20+, Python 3.10+ with [uv], AWS credentials configured, and Bedrock model access for Claude Sonnet in your region.
 
 ```bash
-agentcore dev
+cd app/CustomerSupport
+uv sync
+source .venv/bin/activate
+
+agentcore dev                          # local server on :8080
+agentcore invoke --dev "What's the return policy on headphones?"
 ```
 
-### Deployment
-
-Deploy to AWS:
+Deploy:
 
 ```bash
 agentcore deploy
+agentcore status
+agentcore invoke --session-id <id> --user-id <id> "Look up PROD-002"
+agentcore traces
+agentcore eval
 ```
 
-## Commands
+Set `LOCAL_DEV=1` to read credentials from `.env.local` instead of AgentCore Identity. `.env.local` is gitignored and should stay that way.
 
-| Command | Description |
-| --- | --- |
-| `agentcore create` | Create a new AgentCore project |
-| `agentcore add` | Add resources (agent, memory, credential, gateway, evaluator, policy) |
-| `agentcore remove` | Remove resources |
-| `agentcore dev` | Run agent locally with hot-reload |
-| `agentcore deploy` | Deploy to AWS via CDK |
-| `agentcore status` | Show deployment status |
-| `agentcore invoke` | Invoke agent (local or deployed) |
-| `agentcore logs` | View agent logs |
-| `agentcore traces` | View agent traces |
-| `agentcore eval` | Run evaluations |
-| `agentcore package` | Package agent artifacts |
-| `agentcore validate` | Validate configuration |
-| `agentcore pause` | Pause a deployed agent |
-| `agentcore resume` | Resume a paused agent |
-| `agentcore fetch` | Fetch remote resource definitions |
-| `agentcore import` | Import existing resources |
-| `agentcore update` | Check for CLI updates |
+## Notes
 
-## Configuration
+The product catalog and return policies are in-memory fixtures — the point of the project is the agent architecture, not a real inventory backend. Swapping those for a DynamoDB or RDS lookup behind the existing Gateway targets is the natural next step.
 
-Edit the JSON files in `agentcore/` to configure your project. See `agentcore/.llm-context/` for type definitions and validation constraints.
-
-The project uses a **flat resource model** — agents, memories, credentials, gateways, evaluators, and policies are top-level arrays in `agentcore.json`. Resources are independent; agents discover memories and credentials at runtime via environment variables or SDK calls.
-
-## Resources
-
-| Resource | Purpose |
-| --- | --- |
-| Agent (runtime) | HTTP, MCP, or A2A agent deployed to AgentCore Runtime |
-| Memory | Persistent context storage with configurable strategies |
-| Credential | API key or OAuth credential providers |
-| Gateway | MCP gateway that routes tool calls to targets |
-| Gateway Target | Tool implementation (Lambda, MCP server, OpenAPI, Smithy, API Gateway) |
-| Evaluator | Custom LLM-as-a-Judge or code-based evaluation |
-| Online Eval Config | Continuous evaluation pipeline for deployed agents |
-| Policy | Cedar authorization policies for gateway tools |
-
-### Agent Types
-
-- **Template agents**: Created from framework templates (Strands, LangChain/LangGraph, GoogleADK, OpenAI Agents, Autogen)
-- **BYO agents**: Bring your own code with `agentcore add agent --type byo`
-- **Import agents**: Import existing Bedrock agents with `agentcore import`
-
-### Build Types
-
-- **CodeZip**: Python source packaged as a zip and deployed directly to AgentCore Runtime
-- **Container**: Docker image built via CodeBuild (ARM64), pushed to ECR, and deployed to AgentCore Runtime
-
-## Documentation
-
-- [AgentCore CLI](https://github.com/aws/agentcore-cli)
-- [AgentCore CDK Constructs](https://github.com/aws/agentcore-l3-cdk-constructs)
-- [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/)
+[uv]: https://docs.astral.sh/uv/
